@@ -359,8 +359,8 @@ impl Config {
     /// Parses config text. Unknown keys only log a warning, so a typo or a
     /// removed setting does not stop spun.
     fn parse(text: &str) -> anyhow::Result<Self> {
-        let config: Self = toml::from_str(text)?;
         let found: toml::Table = toml::from_str(text)?;
+        let config: Self = found.clone().try_into()?;
         let known = toml::Table::try_from(&config)?;
         for key in unknown_keys(&found, &known, "") {
             log::warn!("ignoring unknown config key `{key}`");

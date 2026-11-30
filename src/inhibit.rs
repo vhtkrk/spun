@@ -151,14 +151,15 @@ fn wanted(config: &Config, snapshot: &Snapshot) -> bool {
 /// Inhibits idleness while [`Config::tv_mode`] is on and something plays.
 /// The inhibition follows the player and each config edit. Idle inhibition is
 /// optional: without a session bus, spun logs one warning and plays as usual.
-pub fn spawn(mut snapshots: SnapshotRx, mut config: watch::Receiver<Config>) {
+pub fn spawn(
+    connection: Option<zbus::Connection>,
+    mut snapshots: SnapshotRx,
+    mut config: watch::Receiver<Config>,
+) {
     tokio::spawn(async move {
-        let connection = match zbus::Connection::session().await {
-            Ok(connection) => connection,
-            Err(error) => {
-                log::warn!("desktop idle inhibition unavailable: {error}");
-                return;
-            }
+        let Some(connection) = connection else {
+            log::warn!("desktop idle inhibition unavailable: no session bus");
+            return;
         };
         let mut held: Option<Inhibitor> = None;
         loop {

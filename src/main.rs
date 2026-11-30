@@ -43,7 +43,8 @@ async fn show(
     let Some((tray, mut style, mut desktop)) = tray else {
         return log_changes(snapshots, servers).await;
     };
-    let mut redraw = animation(&style);
+    let mut redraw = None;
+    let mut state = tray::icon_state(&Snapshot::default());
     loop {
         // A closed channel disables its branch; discovery may be unavailable.
         tokio::select! {
@@ -59,13 +60,17 @@ async fn show(
             .borrow_and_update()
             .looks
             .style(*desktop.borrow_and_update());
-        // The badge follows each edit of [looks] and each change of the
-        // desktop looks. The desktop watch keeps D-Bus out of each draw.
-        if restyled != style {
-            style = restyled;
-            redraw = animation(&style);
-        }
         let snapshot = snapshots.borrow_and_update().clone();
+        let next_state = tray::icon_state(&snapshot);
+        // The badge follows each edit of [looks] and each change of the
+        // desktop looks. The desktop watch keeps D-Bus out of each draw. The
+        // redraw timer runs only while the badge changes by itself: a paused
+        // or still badge sends no frames.
+        if restyled != style || next_state != state {
+            style = restyled;
+            state = next_state;
+            redraw = animation(&style, state);
+        }
         let found = servers.borrow_and_update().clone();
         let found_web_uis = web_uis.borrow_and_update().clone();
         let icon = style.clone();
@@ -102,8 +107,8 @@ async fn log_changes(
 }
 
 /// A timer for the badge animations, or `None` when the badge holds still.
-fn animation(style: &Style) -> Option<tokio::time::Interval> {
-    style.frame_interval().map(|frame| {
+fn animation(style: &Style, state: icon::State) -> Option<tokio::time::Interval> {
+    style.frame_interval(state).map(|frame| {
         let mut timer = tokio::time::interval(frame);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         timer
@@ -182,13 +187,29 @@ async fn main() -> Result<()> {
     discovery::spawn(discovered_tx, web_ui_tx);
     let (command_tx, command_rx) = tokio::sync::mpsc::channel(player::COMMAND_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    // Also in --headless mode: MPRIS and the notifications are optional,
-    // and a missing session bus only logs one warning.
+    // One shared session-bus connection for everything spun asks of the
+    // desktop: the looks, the idle inhibition, the notifications, and the
+    // other media players. Without a bus, each of these is optional and only
+    // logs one warning. MPRIS keeps its own connection, because it registers
+    // a bus name and serves its interfaces.
+    let bus = match zbus::Connection::session().await {
+        Ok(bus) => Some(bus),
+        Err(error) => {
+            log::warn!("no session bus, so desktop integration is unavailable: {error}");
+            None
+        }
+    };
     mpris::spawn(snapshot_rx.clone(), command_tx.clone(), shutdown_tx.clone());
-    notify::spawn(snapshot_rx.clone(), discovered_rx.clone(), config_error_rx);
-    inhibit::spawn(snapshot_rx.clone(), config_rx.clone());
+    notify::spawn(
+        bus.clone(),
+        snapshot_rx.clone(),
+        discovered_rx.clone(),
+        config_error_rx,
+    );
+    inhibit::spawn(bus.clone(), snapshot_rx.clone(), config_rx.clone());
     let fade = Fade::new();
     other_media::spawn(
+        bus.clone(),
         fade.clone(),
         snapshot_rx.clone(),
         command_tx.clone(),
@@ -199,7 +220,7 @@ async fn main() -> Result<()> {
     let tray = if options.headless {
         None
     } else {
-        let desktop = Desktop::watch().await;
+        let desktop = Desktop::watch(bus).await;
         let style = config.looks.style(*desktop.borrow());
         let handle = SpunTray::new(
             Snapshot::default(),

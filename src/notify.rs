@@ -202,17 +202,15 @@ async fn wait_until(due: Option<Instant>) -> Option<()> {
 /// Notifications are optional: without a session bus, spun logs one warning
 /// and shows none.
 pub fn spawn(
+    connection: Option<zbus::Connection>,
     mut snapshots: SnapshotRx,
     mut servers: DiscoveredRx,
     mut config_errors: watch::Receiver<Option<String>>,
 ) {
     tokio::spawn(async move {
-        let connection = match zbus::Connection::session().await {
-            Ok(connection) => connection,
-            Err(error) => {
-                log::warn!("desktop notifications unavailable: {error}");
-                return;
-            }
+        let Some(connection) = connection else {
+            log::warn!("desktop notifications unavailable: no session bus");
+            return;
         };
         let mut shown = Shown::default();
         // The last notification of each kind, which the next one replaces.

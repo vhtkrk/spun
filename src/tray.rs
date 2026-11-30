@@ -9,7 +9,7 @@ use crate::icon::{self, Clock, State, Style};
 use crate::player::{self, Command, CommandTx, Link, OutputDevice, Snapshot};
 
 /// The state that the badge shows.
-fn icon_state(snapshot: &Snapshot) -> State {
+pub(crate) fn icon_state(snapshot: &Snapshot) -> State {
     let muted = snapshot.muted;
     match snapshot.link {
         Link::NoServer | Link::Disconnected => State::Offline,

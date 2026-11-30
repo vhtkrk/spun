@@ -377,11 +377,17 @@ async fn follow_players(
 
 /// Publishes whether another MPRIS player on the desktop plays, until
 /// shutdown. Without a session bus, spun logs one warning and never fades.
-async fn follow(shutdown: watch::Receiver<bool>, playing_tx: watch::Sender<bool>) {
-    let following = async {
-        let connection = zbus::Connection::session().await?;
-        follow_players(&connection, &playing_tx).await
+async fn follow(
+    connection: Option<zbus::Connection>,
+    shutdown: watch::Receiver<bool>,
+    playing_tx: watch::Sender<bool>,
+) {
+    let Some(connection) = connection else {
+        log::warn!("watching the other media players failed: no session bus");
+        playing_tx.send_replace(false);
+        return;
     };
+    let following = async { follow_players(&connection, &playing_tx).await };
     tokio::select! {
         result = following => {
             if let Err(error) = result {
@@ -399,6 +405,7 @@ async fn follow(shutdown: watch::Receiver<bool>, playing_tx: watch::Sender<bool>
 /// also pauses, and plays again afterwards. Other media is optional:
 /// without a session bus, spun logs one warning and plays as usual.
 pub fn spawn(
+    connection: Option<zbus::Connection>,
     fade: Fade,
     snapshots: SnapshotRx,
     commands: CommandTx,
@@ -407,7 +414,7 @@ pub fn spawn(
 ) {
     tokio::spawn(ramp(fade.clone(), shutdown.clone()));
     let (playing_tx, playing_rx) = watch::channel(false);
-    tokio::spawn(follow(shutdown.clone(), playing_tx));
+    tokio::spawn(follow(connection, shutdown.clone(), playing_tx));
     tokio::spawn(control(
         fade, snapshots, commands, config, playing_rx, shutdown,
     ));
@@ -853,7 +860,8 @@ mod tests {
         let _own = bus_player(&own, "Playing").await;
         let (playing_tx, mut others) = watch::channel(false);
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(follow(shutdown_rx, playing_tx));
+        let connection = Some(zbus::Connection::session().await.unwrap());
+        let task = tokio::spawn(follow(connection, shutdown_rx, playing_tx));
         others_say(&mut others, true).await;
         early.set("Paused").await;
         others_say(&mut others, false).await;

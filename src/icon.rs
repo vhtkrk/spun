@@ -286,9 +286,17 @@ impl Style {
         render(u, n, 360.0 - degrees)
     }
 
-    /// How often the icon changes by itself; `None` when it holds still.
-    pub fn frame_interval(&self) -> Option<std::time::Duration> {
-        self.animations.then_some(SPIN_FRAME)
+    /// How often the icon changes by itself; `None` when it holds still. An
+    /// animated badge turns while it plays, steps while it connects, and
+    /// blinks on an error. A pause holds the angle, so it and the still
+    /// states send no new frames and need no timer.
+    pub fn frame_interval(&self, state: State) -> Option<std::time::Duration> {
+        match state {
+            State::Playing { .. } | State::Connecting | State::Error if self.animations => {
+                Some(SPIN_FRAME)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -383,13 +391,10 @@ pub struct Desktop {
 impl Desktop {
     /// Reads the desktop settings, then follows each change on a background
     /// task. Without a session bus, the settings stay at the default.
-    pub async fn watch() -> watch::Receiver<Self> {
-        let connection = match zbus::Connection::session().await {
-            Ok(connection) => connection,
-            Err(error) => {
-                log::debug!("cannot read the desktop looks: {error}");
-                return watch::channel(Self::default()).1;
-            }
+    pub async fn watch(connection: Option<zbus::Connection>) -> watch::Receiver<Self> {
+        let Some(connection) = connection else {
+            log::debug!("cannot read the desktop looks: no session bus");
+            return watch::channel(Self::default()).1;
         };
         let (tx, rx) = watch::channel(Self::read(&connection).await);
         tokio::spawn(async move {
@@ -626,8 +631,11 @@ mod tests {
             controllable: true,
         };
         assert_eq!(at(stopped, 1), at(stopped, 2));
-        assert_eq!(style.frame_interval(), Some(SPIN_FRAME));
-        assert_eq!(self::style().frame_interval(), None);
+        assert_eq!(style.frame_interval(PLAYING), Some(SPIN_FRAME));
+        assert_eq!(style.frame_interval(State::Paused { muted: false }), None);
+        assert_eq!(style.frame_interval(State::Connecting), Some(SPIN_FRAME));
+        assert_eq!(style.frame_interval(State::Error), Some(SPIN_FRAME));
+        assert_eq!(self::style().frame_interval(PLAYING), None);
     }
 
     #[test]
