@@ -1,6 +1,6 @@
 [package]
 name = "spun"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Lightweight Sendspin client for the Linux/Wayland system tray"
 license = "MIT"
