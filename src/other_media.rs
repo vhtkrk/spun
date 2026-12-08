@@ -280,14 +280,18 @@ struct OtherPlayer {
     playing: bool,
 }
 
-/// The sender and the new state from a `PropertiesChanged` signal of an
-/// MPRIS player, or `None` when the signal carries no playback status.
+/// The sender, borrowed from the message, and the new state from a
+/// `PropertiesChanged` signal of an MPRIS player, or `None` when the signal
+/// carries no playback status.
 // ponytail: reads only a status that the signal carries, as MPRIS requires.
 // A player that only invalidates the property goes unseen until its next
 // signal; ask it with `playing` if a player does that.
-fn status_change(message: &zbus::Message) -> Option<(String, bool)> {
-    use zbus::zvariant::Value;
-    let sender = message.header().sender()?.to_string();
+fn status_change<'a>(message: &'a zbus::Message) -> Option<(&'a str, bool)> {
+    use zbus::zvariant::{Str, Value};
+    // Cloning the name is cheap: it keeps borrowing the header's bytes,
+    // which outlive this function. `as_str` would borrow the local header.
+    let sender: Str<'a> = (*message.header().sender()?).clone().into();
+    let sender = sender.as_borrowed()?;
     let body = message.body();
     let (_, changed, _): (&str, HashMap<&str, Value<'_>>, Vec<&str>) = body.deserialize().ok()?;
     let playing =
@@ -355,19 +359,30 @@ async fn follow_players(
                 // The two streams keep no order between them, so a signal
                 // can come from a player that already left. Only a known
                 // owner counts; a new player is read when it takes its name.
-                if let Some((owner, playing)) = status_change(&message?) {
-                    for player in players.values_mut().filter(|player| player.owner == owner) {
+                let message = message?;
+                if let Some((sender, playing)) = status_change(&message) {
+                    for player in players.values_mut().filter(|player| player.owner == sender) {
                         player.playing = playing;
                     }
                 }
             }
             Some(message) = owners.next() => {
+                let message = message?;
+                // Keep the body alive for as long as the borrowed fields are
+                // used; only the values kept in `players` become Strings.
+                let body = message.body();
                 // An empty owner means that the name is free again.
-                let (name, _, owner): (String, String, String) = message?.body().deserialize()?;
-                players.remove(&name);
-                if other(&name) && !owner.is_empty() {
-                    let playing = playing(connection, &name).await;
-                    players.insert(name, OtherPlayer { owner, playing });
+                let (name, _, owner): (&str, &str, &str) = body.deserialize()?;
+                players.remove(name);
+                if other(name) && !owner.is_empty() {
+                    let playing = playing(connection, name).await;
+                    players.insert(
+                        name.to_string(),
+                        OtherPlayer {
+                            owner: owner.to_string(),
+                            playing,
+                        },
+                    );
                 }
             }
             else => return Ok(()),
@@ -695,7 +710,7 @@ mod tests {
     #[tokio::test]
     async fn another_player_fades_spun_and_the_end_of_the_snooze_pauses_it() {
         let fade = Fade::new();
-        let (snapshots, snapshot_rx) = watch::channel(playing_player(true));
+        let (snapshots, snapshot_rx) = watch::channel(Arc::new(playing_player(true)));
         let (commands, mut command_rx) = tokio::sync::mpsc::channel(4);
         let (config, config_rx) = watch::channel(Config {
             other_media_action: Some(OtherMediaAction::Mute),
@@ -757,7 +772,7 @@ mod tests {
     #[tokio::test]
     async fn pause_mode_pauses_after_the_fade_and_plays_again_when_the_other_player_stops() {
         let fade = Fade::new();
-        let (snapshots, snapshot_rx) = watch::channel(playing_player(true));
+        let (snapshots, snapshot_rx) = watch::channel(Arc::new(playing_player(true)));
         let (commands, mut command_rx) = tokio::sync::mpsc::channel(4);
         let (_config, config_rx) = watch::channel(Config {
             other_media_action: Some(OtherMediaAction::Pause),
@@ -784,7 +799,7 @@ mod tests {
         assert_eq!(fade.wanted(), 0.0);
 
         // The server reports the pause, as it does for a command.
-        snapshots.send_replace(playing_player(false));
+        snapshots.send_replace(Arc::new(playing_player(false)));
         others.send_replace(false);
         let play = tokio::time::timeout(Duration::from_secs(2), command_rx.recv())
             .await
@@ -799,6 +814,36 @@ mod tests {
             .unwrap()
             .unwrap();
     }
+
+    /// A `PropertiesChanged` signal from `:1.42` with `status`.
+    fn status_signal(status: &str) -> zbus::Message {
+        use zbus::zvariant::Value;
+        let mut changed = HashMap::new();
+        changed.insert("PlaybackStatus", Value::from(status));
+        zbus::Message::signal(
+            MPRIS_PATH,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .unwrap()
+        .sender(":1.42")
+        .unwrap()
+        .build(&(MPRIS_PLAYER_INTERFACE, changed, Vec::<&str>::new()))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_status_change_borrows_the_sender_and_reads_the_status() {
+        assert_eq!(
+            status_change(&status_signal("Playing")),
+            Some((":1.42", true))
+        );
+        assert_eq!(
+            status_change(&status_signal("Paused")),
+            Some((":1.42", false))
+        );
+    }
+
     /// A fake MPRIS player on the session bus that owns `name`. It reports
     /// `status` after each call of the returned handle's `set`.
     async fn bus_player(name: &str, status: &str) -> BusPlayer {

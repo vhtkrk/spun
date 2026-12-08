@@ -104,6 +104,16 @@ impl State {
     fn turns(self) -> bool {
         matches!(self, Self::Playing { .. } | Self::Paused { .. })
     }
+
+    /// True for the states whose look can change with the animation frame:
+    /// the turn, the connecting steps, and the error blink. The rest keep one
+    /// look, so they stay on frame 0.
+    fn uses_frames(self) -> bool {
+        matches!(
+            self,
+            Self::Playing { .. } | Self::Paused { .. } | Self::Connecting | Self::Error
+        )
+    }
 }
 
 /// How long the badge has shown its state, for the animations. A new state
@@ -232,6 +242,18 @@ pub struct Style {
 }
 
 impl Style {
+    /// The animation frame in `state` at `run`. A badge that holds still
+    /// stays on frame 0; a turning, stepping, or blinking one advances one
+    /// frame per [`SPIN_FRAME`]. The tray draws both the colours and the
+    /// rotation from this frame, so two reads within it get the same pixels.
+    pub(crate) fn frame(&self, state: State, run: Duration) -> u32 {
+        if self.animations && state.uses_frames() {
+            (run.as_millis() / SPIN_FRAME.as_millis()) as u32
+        } else {
+            0
+        }
+    }
+
     /// The colours of the U and the N in `state`, `run` into its animation.
     /// The primary and secondary colours come from the config first, then
     /// the server, then the desktop.
@@ -242,12 +264,7 @@ impl Style {
             .or(server.secondary)
             .unwrap_or_else(|| shade(primary, self.dark));
         let grey = self.inactive;
-        // A still badge stays on frame 0.
-        let frame = if self.animations {
-            run.as_millis() / SPIN_FRAME.as_millis()
-        } else {
-            0
-        };
+        let frame = self.frame(state, run);
         match state {
             State::Playing { muted: true }
             | State::Paused { muted: true }
@@ -276,14 +293,30 @@ impl Style {
     /// The icon for `state`, `run` into its animation, as ARGB32 pixels in
     /// network byte order. With animations on, the badge turns while it
     /// plays and keeps its angle while paused. Otherwise it stands upright.
+    #[cfg(test)]
     pub fn pixels(&self, state: State, server: ServerColors, run: Duration) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+        self.pixels_into(state, server, run, &mut pixels);
+        pixels
+    }
+
+    /// Fills `out` with the pixels for `state`, `run` into its animation,
+    /// reusing the buffer's capacity. The tray keeps one buffer per rendered
+    /// frame, since ksni asks for the pixmap twice on each update.
+    pub(crate) fn pixels_into(
+        &self,
+        state: State,
+        server: ServerColors,
+        run: Duration,
+        out: &mut Vec<u8>,
+    ) {
         let degrees = if self.animations && state.turns() {
             run.as_secs_f64() / SPIN_SECONDS * 360.0
         } else {
             0.0
         };
         let (u, n) = self.glyph_colors(state, server, run);
-        render(u, n, 360.0 - degrees)
+        render_into(u, n, 360.0 - degrees, out);
     }
 
     /// How often the icon changes by itself; `None` when it holds still. An
@@ -304,11 +337,20 @@ impl Style {
 /// centre by `degrees`. Sampling the masks per destination pixel keeps the
 /// rotation smooth, and since the masks are disjoint the two colours simply
 /// paint over each other.
+#[cfg(test)]
 fn render(u_rgb: Rgb, n_rgb: Rgb, degrees: f64) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    render_into(u_rgb, n_rgb, degrees, &mut pixels);
+    pixels
+}
+
+/// Draws into a caller-owned buffer, clearing it first and keeping its
+/// capacity so repeated frames do not allocate.
+fn render_into(u_rgb: Rgb, n_rgb: Rgb, degrees: f64, out: &mut Vec<u8>) {
+    out.clear();
     let angle = degrees.to_radians();
     let (sin, cos) = angle.sin_cos();
     let center = (f64::from(SIZE) - 1.0) / 2.0;
-    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     for y in 0..SIZE {
         for x in 0..SIZE {
             // Rotate the destination pixel back to the mask it came from.
@@ -321,10 +363,9 @@ fn render(u_rgb: Rgb, n_rgb: Rgb, degrees: f64) -> Vec<u8> {
             let (alpha, rgb) = over(u, u_rgb, n, n_rgb);
             // ARGB32 in network byte order: a, r, g, b.
             let alpha = (alpha * 255.0).round() as u8;
-            pixels.extend_from_slice(&[alpha, rgb.r, rgb.g, rgb.b]);
+            out.extend_from_slice(&[alpha, rgb.r, rgb.g, rgb.b]);
         }
     }
-    pixels
 }
 
 /// `top` over `bottom`, returning the combined alpha and the colour to draw

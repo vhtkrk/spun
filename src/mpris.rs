@@ -1,5 +1,5 @@
 use std::hash::{DefaultHasher, Hasher};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use mpris_server::{
     LoopStatus, Metadata, PlaybackStatus, PlayerInterface, Property, RootInterface, Server, Signal,
@@ -15,7 +15,7 @@ use crate::player::{self, Art, Command, CommandTx, Progress, Snapshot};
 const JUMP_TOLERANCE_MS: i64 = 1000;
 
 pub struct Mpris {
-    snapshot: watch::Receiver<Snapshot>,
+    snapshot: watch::Receiver<Arc<Snapshot>>,
     command_tx: CommandTx,
     shutdown_tx: watch::Sender<bool>,
     /// `file://` URL of the current album art file.
@@ -23,8 +23,9 @@ pub struct Mpris {
 }
 
 impl Mpris {
-    fn snapshot(&self) -> Snapshot {
-        self.snapshot.borrow().clone()
+    /// The current snapshot, shared with every getter instead of cloned.
+    fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&*self.snapshot.borrow())
     }
 
     fn allowed(&self, name: &str) -> bool {
@@ -314,6 +315,73 @@ pub fn metadata(snapshot: &Snapshot, art_url: Option<&str>) -> Metadata {
     builder.build()
 }
 
+/// The properties whose MPRIS-visible values differ from `old`. `old` is
+/// `None` until the first snapshot arrives, so that update announces every
+/// property. Art URLs live behind the server's mutex, so the loop passes both
+/// the previous and the current one in.
+fn changed_properties(
+    old: Option<&Snapshot>,
+    old_art_url: Option<&str>,
+    new: &Snapshot,
+    art_url: Option<&str>,
+) -> Vec<Property> {
+    let Some(old) = old else {
+        return vec![
+            Property::PlaybackStatus(playback_status(new)),
+            Property::Metadata(metadata(new, art_url)),
+            Property::Volume(new.volume as f64 / 100.0),
+            Property::CanPlay(new.allows("play")),
+            Property::CanPause(new.allows("pause")),
+            Property::CanGoNext(new.allows("next")),
+            Property::CanGoPrevious(new.allows("previous")),
+            Property::LoopStatus(loop_status(new)),
+            Property::Shuffle(shuffle(new)),
+        ];
+    };
+
+    let mut changed = Vec::new();
+    if playback_status(old) != playback_status(new) {
+        changed.push(Property::PlaybackStatus(playback_status(new)));
+    }
+    // The track id hashes the title, artist and album, and the length comes
+    // from the progress duration. Each new art file gets a new URL.
+    let duration = |s: &Snapshot| {
+        s.progress
+            .filter(|p| p.duration_ms > 0)
+            .map(|p| p.duration_ms)
+    };
+    if old.title != new.title
+        || old.artist != new.artist
+        || old.album != new.album
+        || duration(old) != duration(new)
+        || old_art_url != art_url
+    {
+        changed.push(Property::Metadata(metadata(new, art_url)));
+    }
+    if old.volume != new.volume {
+        changed.push(Property::Volume(new.volume as f64 / 100.0));
+    }
+    if old.allows("play") != new.allows("play") {
+        changed.push(Property::CanPlay(new.allows("play")));
+    }
+    if old.allows("pause") != new.allows("pause") {
+        changed.push(Property::CanPause(new.allows("pause")));
+    }
+    if old.allows("next") != new.allows("next") {
+        changed.push(Property::CanGoNext(new.allows("next")));
+    }
+    if old.allows("previous") != new.allows("previous") {
+        changed.push(Property::CanGoPrevious(new.allows("previous")));
+    }
+    if loop_status(old) != loop_status(new) {
+        changed.push(Property::LoopStatus(loop_status(new)));
+    }
+    if shuffle(old) != shuffle(new) {
+        changed.push(Property::Shuffle(shuffle(new)));
+    }
+    changed
+}
+
 /// The track position now. MPRIS listeners ask for it; spun sends no change
 /// signal for it, as the MPRIS spec says.
 fn position(snapshot: &Snapshot) -> Time {
@@ -362,7 +430,7 @@ fn write_art(art: &Art) -> anyhow::Result<(tempfile::NamedTempFile, String)> {
 /// MPRIS is optional: without a session bus, spun logs one warning and
 /// playback continues.
 pub fn spawn(
-    mut snapshot: watch::Receiver<Snapshot>,
+    mut snapshot: watch::Receiver<Arc<Snapshot>>,
     command_tx: CommandTx,
     shutdown_tx: watch::Sender<bool>,
 ) {
@@ -387,11 +455,14 @@ pub fn spawn(
         let mut last_art: Option<Art> = None;
         // The current art file; dropping it deletes it.
         let mut art_file = None;
-        // The last snapshot that the loop handled. The art URL belongs to it.
-        let mut s = Snapshot::default();
+        // The last snapshot that the loop handled. `None` until the first
+        // update, so that one announces every property. The art URL belongs
+        // to that snapshot; it changes when a new art file is written.
+        let mut previous: Option<Arc<Snapshot>> = None;
+        let mut previous_art_url: Option<String> = None;
         while snapshot.changed().await.is_ok() {
-            let old_progress = s.progress;
-            s = snapshot.borrow_and_update().clone();
+            let old_progress = previous.as_ref().and_then(|s| s.progress);
+            let s = Arc::clone(&*snapshot.borrow_and_update());
             let art = s.art.clone();
             if let Some(art) = art {
                 let changed = last_art.as_ref().is_none_or(|old| !old.ptr_eq(&art));
@@ -412,21 +483,14 @@ pub fn spawn(
                 *server.imp().art_url.lock().unwrap() = None;
             }
             let art_url = server.imp().art_url.lock().unwrap().clone();
-            // ponytail: sends all nine on each change; compare with the
-            // last values if the traffic matters.
-            if let Err(error) = server
-                .properties_changed([
-                    Property::PlaybackStatus(playback_status(&s)),
-                    Property::Metadata(metadata(&s, art_url.as_deref())),
-                    Property::Volume(s.volume as f64 / 100.0),
-                    Property::CanPlay(s.allows("play")),
-                    Property::CanPause(s.allows("pause")),
-                    Property::CanGoNext(s.allows("next")),
-                    Property::CanGoPrevious(s.allows("previous")),
-                    Property::LoopStatus(loop_status(&s)),
-                    Property::Shuffle(shuffle(&s)),
-                ])
-                .await
+            let changed = changed_properties(
+                previous.as_deref(),
+                previous_art_url.as_deref(),
+                &s,
+                art_url.as_deref(),
+            );
+            if !changed.is_empty()
+                && let Err(error) = server.properties_changed(changed).await
             {
                 log::warn!("notifying MPRIS listeners failed: {error}");
             }
@@ -440,6 +504,8 @@ pub fn spawn(
                     log::warn!("notifying MPRIS listeners of a seek failed: {error}");
                 }
             }
+            previous = Some(s);
+            previous_art_url = art_url;
         }
         log::debug!("MPRIS task finished");
     });
@@ -604,15 +670,86 @@ mod tests {
         assert_eq!(repeat_mode(LoopStatus::Playlist), RepeatMode::All);
     }
 
+    #[test]
+    fn changed_properties_reports_only_changed_values() {
+        let base = Snapshot {
+            link: crate::player::Link::Connected,
+            title: Some("Song".into()),
+            playing: true,
+            volume: 50,
+            controllable: true,
+            supported_commands: vec![
+                "play".into(),
+                "pause".into(),
+                "next".into(),
+                "previous".into(),
+            ],
+            ..Snapshot::default()
+        };
+        // An unchanged snapshot needs no D-Bus signal.
+        assert!(changed_properties(Some(&base), None, &base, None).is_empty());
+
+        let louder = Snapshot {
+            volume: 60,
+            ..base.clone()
+        };
+        assert_eq!(
+            changed_properties(Some(&base), None, &louder, None),
+            vec![Property::Volume(0.6)]
+        );
+
+        // The title is both metadata and part of the track id; playing stays
+        // true, so the playback status does not change with it.
+        let retitled = Snapshot {
+            title: Some("Another song".into()),
+            ..base.clone()
+        };
+        assert_eq!(
+            changed_properties(Some(&base), None, &retitled, None),
+            vec![Property::Metadata(metadata(&retitled, None))]
+        );
+
+        // A new art file changes the metadata even when the snapshot does not.
+        let art = "file:///tmp/spun-art-new.png";
+        assert_eq!(
+            changed_properties(Some(&base), None, &base, Some(art)),
+            vec![Property::Metadata(metadata(&base, Some(art)))]
+        );
+        assert!(changed_properties(Some(&base), Some(art), &base, Some(art)).is_empty());
+
+        let paused = Snapshot {
+            playing: false,
+            ..base.clone()
+        };
+        assert_eq!(
+            changed_properties(Some(&base), None, &paused, None),
+            vec![Property::PlaybackStatus(PlaybackStatus::Paused)]
+        );
+
+        // The first update announces all nine, even though the state may
+        // resemble the default snapshot.
+        let first = changed_properties(None, None, &base, None);
+        assert_eq!(first.len(), 9);
+        assert_eq!(first[0], Property::PlaybackStatus(PlaybackStatus::Playing));
+        assert_eq!(first[1], Property::Metadata(metadata(&base, None)));
+        assert_eq!(first[2], Property::Volume(0.5));
+        assert_eq!(first[3], Property::CanPlay(true));
+        assert_eq!(first[4], Property::CanPause(true));
+        assert_eq!(first[5], Property::CanGoNext(true));
+        assert_eq!(first[6], Property::CanGoPrevious(true));
+        assert_eq!(first[7], Property::LoopStatus(LoopStatus::None));
+        assert_eq!(first[8], Property::Shuffle(false));
+    }
+
     #[tokio::test]
     #[ignore = "requires an isolated session bus; run under dbus-run-session"]
     async fn dbus_mpris_answers_play_pause() {
-        let (snapshot_tx, snapshot_rx) = watch::channel(Snapshot {
+        let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(Snapshot {
             link: crate::player::Link::Connected,
             controllable: true,
             supported_commands: vec!["play".into(), "pause".into()],
             ..Snapshot::default()
-        });
+        }));
         let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(1);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let server = Server::new(

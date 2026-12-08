@@ -2,6 +2,7 @@
 //! spun cannot reach, a stream that spun cannot play, a choice between
 //! servers, and a config edit with an error.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -128,6 +129,20 @@ impl Shown {
     }
 }
 
+/// Escapes the markup characters a daemon may parse in a notification body.
+/// Bodies without them keep borrowing the original, so nothing is allocated.
+fn escape_body(body: &str) -> Cow<'_, str> {
+    if body.contains('&') || body.contains('<') || body.contains('>') {
+        Cow::Owned(
+            body.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;"),
+        )
+    } else {
+        Cow::Borrowed(body)
+    }
+}
+
 /// Shows a desktop notification and returns its ID. It replaces the
 /// notification with `replaces_id`; 0 replaces none. Daemons can parse markup
 /// in the body, so the body escapes `&`, `<`, and `>`.
@@ -137,10 +152,7 @@ async fn notify(
     summary: &str,
     body: &str,
 ) -> anyhow::Result<u32> {
-    let body = body
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+    let body = escape_body(body);
     // The arguments: app_name, replaces_id, app_icon, summary, body,
     // actions, hints, and expire_timeout. -1 lets the daemon pick the time.
     // The icon and the desktop-entry hint let the desktop show the name and
@@ -156,7 +168,7 @@ async fn notify(
         replaces_id,
         crate::APP_ID,
         summary,
-        body,
+        &*body,
         actions.as_slice(),
         hints,
         -1_i32,
@@ -268,6 +280,15 @@ mod tests {
             error: error.map(Into::into),
             ..Snapshot::default()
         }
+    }
+
+    #[test]
+    fn body_escaping_only_allocates_when_needed() {
+        let plain = "spun cannot play";
+        assert!(matches!(escape_body(plain), Cow::Borrowed(s) if s.as_ptr() == plain.as_ptr()));
+        let markup = "a & b < c > d";
+        assert!(matches!(escape_body(markup), Cow::Owned(_)));
+        assert_eq!(escape_body(markup).into_owned(), "a &amp; b &lt; c &gt; d");
     }
 
     #[test]

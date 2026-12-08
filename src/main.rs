@@ -8,6 +8,8 @@ mod other_media;
 mod player;
 mod tray;
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use ksni::{Handle, TrayMethods};
 use tokio::sync::watch;
@@ -36,7 +38,7 @@ type TrayView = (Handle<SpunTray>, Style, watch::Receiver<Desktop>);
 async fn show(
     mut snapshots: player::SnapshotRx,
     mut servers: player::DiscoveredRx,
-    mut web_uis: watch::Receiver<Vec<String>>,
+    mut web_uis: watch::Receiver<Arc<Vec<String>>>,
     mut config: watch::Receiver<Config>,
     tray: Option<TrayView>,
 ) -> Result<()> {
@@ -45,12 +47,21 @@ async fn show(
     };
     let mut redraw = None;
     let mut state = tray::icon_state(&Snapshot::default());
+    // Carry the lists that discovery has already found into the first update.
+    // After that a list is only handed to the tray when its watch signaled,
+    // so an animation tick does not touch it.
+    let mut found = Some(Arc::clone(&*servers.borrow()));
+    let mut found_web_uis = Some(Arc::clone(&*web_uis.borrow()));
     loop {
         // A closed channel disables its branch; discovery may be unavailable.
         tokio::select! {
             Ok(()) = snapshots.changed() => {}
-            Ok(()) = servers.changed() => {}
-            Ok(()) = web_uis.changed() => {}
+            Ok(()) = servers.changed() => {
+                found = Some(Arc::clone(&*servers.borrow_and_update()));
+            }
+            Ok(()) = web_uis.changed() => {
+                found_web_uis = Some(Arc::clone(&*web_uis.borrow_and_update()));
+            }
             Ok(()) = config.changed() => {}
             Ok(()) = desktop.changed() => {}
             Some(_) = next_tick(&mut redraw) => {}
@@ -60,7 +71,7 @@ async fn show(
             .borrow_and_update()
             .looks
             .style(*desktop.borrow_and_update());
-        let snapshot = snapshots.borrow_and_update().clone();
+        let snapshot = Arc::clone(&*snapshots.borrow_and_update());
         let next_state = tray::icon_state(&snapshot);
         // The badge follows each edit of [looks] and each change of the
         // desktop looks. The desktop watch keeps D-Bus out of each draw. The
@@ -71,15 +82,18 @@ async fn show(
             state = next_state;
             redraw = animation(&style, state);
         }
-        let found = servers.borrow_and_update().clone();
-        let found_web_uis = web_uis.borrow_and_update().clone();
         let icon = style.clone();
         // ksni sends only what changed, so a redraw of a still badge sends
-        // nothing.
+        // nothing. The discovered lists stay out of this update unless they
+        // changed: sharing them as `Arc` keeps the tray from cloning them.
         tray.update(|tray| {
             tray.set_snapshot(snapshot);
-            tray.servers = found;
-            tray.web_uis = found_web_uis;
+            if let Some(found) = found.take() {
+                tray.servers = found;
+            }
+            if let Some(found) = found_web_uis.take() {
+                tray.web_uis = found;
+            }
             tray.icon = icon;
         })
         .await
@@ -181,9 +195,9 @@ async fn main() -> Result<()> {
         config_tx.clone(),
         config_error_tx,
     ));
-    let (snapshot_tx, snapshot_rx) = watch::channel(Snapshot::default());
-    let (discovered_tx, discovered_rx) = watch::channel(Vec::new());
-    let (web_ui_tx, web_ui_rx) = watch::channel(Vec::new());
+    let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(Snapshot::default()));
+    let (discovered_tx, discovered_rx) = watch::channel(Arc::new(Vec::new()));
+    let (web_ui_tx, web_ui_rx) = watch::channel(Arc::new(Vec::new()));
     discovery::spawn(discovered_tx, web_ui_tx);
     let (command_tx, command_rx) = tokio::sync::mpsc::channel(player::COMMAND_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

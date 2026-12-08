@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use anyhow::Context;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -88,14 +89,20 @@ fn web_ui_from_service(info: &ServiceInfo) -> anyhow::Result<String> {
 // match, and then only a lone server is found. Parse the hosts as IP
 // addresses if that matters.
 pub fn web_ui_url<'a>(server_url: &str, web_uis: &'a [String]) -> Option<&'a String> {
-    let host = |url: &str| {
-        let url: http::Uri = url.parse().ok()?;
-        url.host().map(str::to_ascii_lowercase)
-    };
-    let server = host(server_url)?;
-    let same_host = web_uis
-        .iter()
-        .find(|web_ui| host(web_ui).as_ref() == Some(&server));
+    let server: http::Uri = server_url.parse().ok()?;
+    let server_host = server.host()?;
+    // `http::Uri` is owned, so compare hosts while each parsed URI is alive
+    // instead of lowercasing them into Strings.
+    let same_host = web_uis.iter().find(|web_ui| {
+        web_ui
+            .parse::<http::Uri>()
+            .ok()
+            .and_then(|url| {
+                url.host()
+                    .map(|host| host.eq_ignore_ascii_case(server_host))
+            })
+            .unwrap_or(false)
+    });
     let lone = match web_uis {
         [web_ui] => Some(web_ui),
         _ => None,
@@ -106,7 +113,7 @@ pub fn web_ui_url<'a>(server_url: &str, web_uis: &'a [String]) -> Option<&'a Str
 /// Browses the LAN for Sendspin servers and Music Assistant web UIs, and
 /// publishes each current list into its channel. Without multicast, spun
 /// logs a warning and runs without discovery.
-pub fn spawn(servers: watch::Sender<Vec<Server>>, web_uis: watch::Sender<Vec<String>>) {
+pub fn spawn(servers: watch::Sender<Arc<Vec<Server>>>, web_uis: watch::Sender<Arc<Vec<String>>>) {
     let browsing = ServiceDaemon::new().and_then(|daemon| {
         browse(&daemon, SERVICE_TYPE, server_from_service, servers)?;
         browse(&daemon, MUSIC_ASSISTANT_TYPE, web_ui_from_service, web_uis)
@@ -125,7 +132,7 @@ fn browse<T>(
     daemon: &ServiceDaemon,
     service_type: &str,
     parse: fn(&ServiceInfo) -> anyhow::Result<T>,
-    tx: watch::Sender<Vec<T>>,
+    tx: watch::Sender<Arc<Vec<T>>>,
 ) -> mdns_sd::Result<()>
 where
     T: Clone + Ord + Send + Sync + 'static,
@@ -142,7 +149,7 @@ where
             }
             let mut list: Vec<T> = found.values().cloned().collect();
             list.sort();
-            if tx.send(list).is_err() {
+            if tx.send(Arc::new(list)).is_err() {
                 return;
             }
         }
@@ -160,7 +167,15 @@ fn apply_event<T: Clone + PartialEq>(
 ) -> bool {
     match event {
         ServiceEvent::ServiceResolved(info) => match parse(&info) {
-            Ok(item) => found.insert(info.get_fullname().to_string(), item.clone()) != Some(item),
+            Ok(item) => {
+                let name = info.get_fullname();
+                if found.get(name).is_some_and(|old| old == &item) {
+                    false
+                } else {
+                    found.insert(name.to_string(), item);
+                    true
+                }
+            }
             Err(error) => {
                 log::debug!("skipping discovered service: {error}");
                 false
@@ -248,6 +263,21 @@ mod tests {
         assert_eq!(web_ui_url(named, &both), None);
         assert_eq!(web_ui_url(named, &both[..1]), Some(&kitchen));
         assert_eq!(web_ui_url(ipv4, &[]), None);
+    }
+
+    #[test]
+    fn web_ui_host_matching_ignores_ascii_case() {
+        let mixed = "http://Music.LAN:8095/".to_string();
+        let other = "http://attic.lan:8095/".to_string();
+        let both = [other.clone(), mixed.clone()];
+        assert_eq!(
+            web_ui_url("ws://music.lan:8927/sendspin", &both),
+            Some(&mixed)
+        );
+        assert_eq!(
+            web_ui_url("ws://MUSIC.LAN:8927/sendspin", &both),
+            Some(&mixed)
+        );
     }
 
     #[test]

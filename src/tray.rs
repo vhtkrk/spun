@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ksni::Tray;
 use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use sendspin::protocol::messages::RepeatMode;
@@ -24,6 +26,17 @@ pub(crate) fn icon_state(snapshot: &Snapshot) -> State {
             controllable: snapshot.controllable,
         },
     }
+}
+
+/// The inputs that decide the badge pixels. ksni asks for the pixmap twice
+/// per update: once to hash it and once for the D-Bus getter. The clock runs
+/// between the two, so a frame is kept until one of these changes.
+#[derive(PartialEq, Eq)]
+struct RenderKey {
+    style: Style,
+    state: State,
+    colors: icon::ServerColors,
+    frame: u32,
 }
 
 /// Two `activate` calls within this window count as a double click. The SNI
@@ -78,10 +91,10 @@ fn panel_for_desktop(desktop: &str) -> Panel {
 pub struct SpunTray {
     /// The player state. `set_snapshot` changes it, so that `clock` sees
     /// each change of badge state.
-    snapshot: Snapshot,
-    pub servers: Vec<discovery::Server>,
+    snapshot: Arc<Snapshot>,
+    pub servers: Arc<Vec<discovery::Server>>,
     /// The Music Assistant web UIs on the LAN, for `open_web_ui`.
-    pub web_uis: Vec<String>,
+    pub web_uis: Arc<Vec<String>>,
     /// The config, for the mouse bindings and the settings in the menu. A
     /// menu pick changes only this copy, so the next edit of the config
     /// file or the next start brings the configured value back.
@@ -91,6 +104,9 @@ pub struct SpunTray {
     /// How long the badge has shown its state. The frame follows this clock
     /// instead of a counter.
     clock: Clock,
+    /// The last rendered pixels and the inputs they used. ksni calls
+    /// `icon_pixmap` on its one D-Bus task, so a `RefCell` suffices here.
+    rendered: std::cell::RefCell<Option<(RenderKey, Vec<u8>)>>,
     /// The output devices for the menu; the list refreshes when the menu opens.
     pub devices: Vec<OutputDevice>,
     command_tx: CommandTx,
@@ -111,9 +127,10 @@ impl SpunTray {
     ) -> Self {
         Self {
             clock: Clock::new(icon_state(&snapshot), std::time::Instant::now()),
-            snapshot,
-            servers: Vec::new(),
-            web_uis: Vec::new(),
+            rendered: std::cell::RefCell::new(None),
+            snapshot: Arc::new(snapshot),
+            servers: Arc::new(Vec::new()),
+            web_uis: Arc::new(Vec::new()),
             config,
             icon,
             devices,
@@ -126,7 +143,7 @@ impl SpunTray {
 
     /// Takes a new player state. A new badge state starts its animation
     /// again.
-    pub fn set_snapshot(&mut self, snapshot: Snapshot) {
+    pub fn set_snapshot(&mut self, snapshot: Arc<Snapshot>) {
         self.clock
             .set(icon_state(&snapshot), std::time::Instant::now());
         self.snapshot = snapshot;
@@ -165,7 +182,10 @@ impl SpunTray {
     /// The web UI of the Music Assistant server behind the current Sendspin
     /// server.
     fn web_ui_url(&self) -> Option<&String> {
-        discovery::web_ui_url(self.snapshot.server_url.as_deref()?, &self.web_uis)
+        discovery::web_ui_url(
+            self.snapshot.server_url.as_deref()?,
+            self.web_uis.as_slice(),
+        )
     }
 
     /// Opens the Music Assistant web UI in the desktop browser. Failures
@@ -475,10 +495,31 @@ impl Tray for SpunTray {
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         let state = icon_state(&self.snapshot);
         let run = self.clock.run(std::time::Instant::now());
+        let key = RenderKey {
+            style: self.icon.clone(),
+            state,
+            colors: self.snapshot.colors,
+            frame: self.icon.frame(state, run),
+        };
+        let mut rendered = self.rendered.borrow_mut();
+        if rendered.as_ref().is_none_or(|(old, _)| *old != key) {
+            // The angle comes from the frame, not the continuous clock, so
+            // the hash call and the D-Bus getter draw the same pixels. Reuse
+            // the buffer to keep the 64 KiB allocation across frames.
+            let frame_run = icon::SPIN_FRAME * key.frame;
+            let mut pixels = match rendered.take() {
+                Some((_, pixels)) => pixels,
+                None => Vec::with_capacity((icon::SIZE * icon::SIZE * 4) as usize),
+            };
+            key.style
+                .pixels_into(state, key.colors, frame_run, &mut pixels);
+            *rendered = Some((key, pixels));
+        }
         vec![ksni::Icon {
             width: icon::SIZE as i32,
             height: icon::SIZE as i32,
-            data: self.icon.pixels(state, self.snapshot.colors, run),
+            // ksni's Icon owns its data, so this clone cannot be avoided.
+            data: rendered.as_ref().unwrap().1.clone(),
         }]
     }
 
@@ -586,7 +627,7 @@ impl Tray for SpunTray {
 
         let mut more = vec![
             device_menu(&self.devices, s.audio_device.as_deref()),
-            server_menu(s, &self.servers),
+            server_menu(s, self.servers.as_slice()),
             action(
                 "Open Music Assistant",
                 "web-browser",
@@ -776,13 +817,46 @@ mod tests {
         assert_ne!(tray.icon_pixmap()[0].data, upright);
 
         // A pause keeps the angle, so the panel gets no new frames.
-        tray.set_snapshot(Snapshot {
+        tray.set_snapshot(Arc::new(Snapshot {
             playing: false,
             ..playing
-        });
+        }));
         let paused = tray.icon_pixmap()[0].data.clone();
         assert_ne!(paused, upright, "the pause keeps the angle");
         assert_eq!(tray.icon_pixmap()[0].data, paused);
+    }
+
+    #[test]
+    fn the_badge_is_rendered_once_per_animation_frame() {
+        let (command_tx, _command_rx) = tokio::sync::mpsc::channel(1);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let playing = Snapshot {
+            link: Link::Connected,
+            playing: true,
+            ..Snapshot::default()
+        };
+        let mut tray = tray(
+            TrayConfig::default(),
+            playing.clone(),
+            command_tx,
+            shutdown_tx,
+        );
+        tray.icon.animations = true;
+        // Stay a quarter frame clear of the boundary, so the two reads cannot
+        // straddle it even if the test is descheduled between them.
+        let now = std::time::Instant::now();
+        let quarter = icon::SPIN_FRAME / 4;
+        tray.clock = Clock::new(icon_state(&playing), now - icon::SPIN_FRAME * 3 - quarter);
+        let first = tray.icon_pixmap()[0].data.clone();
+        assert_eq!(
+            tray.icon_pixmap()[0].data,
+            first,
+            "the hash call and the D-Bus getter share one render"
+        );
+
+        // A later frame turns the badge to a new angle, so it sends new pixels.
+        tray.clock = Clock::new(icon_state(&playing), now - icon::SPIN_FRAME * 5 - quarter);
+        assert_ne!(tray.icon_pixmap()[0].data, first);
     }
 
     #[tokio::test]
@@ -805,10 +879,10 @@ mod tests {
         assert!(!handle.is_closed());
         let title = handle
             .update(|tray| {
-                tray.snapshot = Snapshot {
+                tray.snapshot = Arc::new(Snapshot {
                     title: Some("D-Bus test".into()),
                     ..Snapshot::default()
-                };
+                });
                 tray.snapshot.title.clone()
             })
             .await;
@@ -829,12 +903,12 @@ mod tests {
             shutdown_tx,
         );
         assert_eq!(tray.tool_tip().description, "Connecting...");
-        tray.snapshot = Snapshot {
+        tray.snapshot = Arc::new(Snapshot {
             link: Link::Connected,
             title: Some("Song".into()),
             artist: Some("Band".into()),
             ..Snapshot::default()
-        };
+        });
         assert_eq!(tray.tool_tip().description, "Song – Band");
         assert_eq!(tray.tool_tip().title, "spun");
     }
@@ -874,7 +948,7 @@ mod tests {
         tray.activate(0, 0);
         assert_eq!(command_rx.recv().await, Some(Command::TogglePlayback));
         // A left click does nothing while playback control is unavailable.
-        tray.snapshot.playing = true;
+        Arc::make_mut(&mut tray.snapshot).playing = true;
         tray.activate(0, 0);
         assert!(command_rx.try_recv().is_err());
     }
@@ -1034,7 +1108,7 @@ mod tests {
             ..connected(&[])
         };
         let mut tray = tray(TrayConfig::default(), snapshot, command_tx, shutdown_tx);
-        tray.servers = vec![
+        tray.servers = Arc::new(vec![
             discovery::Server {
                 label: "Attic".into(),
                 url: "ws://192.168.1.21:8927/sendspin".into(),
@@ -1043,7 +1117,7 @@ mod tests {
                 label: "Kitchen".into(),
                 url: kitchen,
             },
-        ];
+        ]);
         let menu = tray.menu();
         assert_eq!(
             labels(&menu),
@@ -1191,7 +1265,7 @@ mod tests {
             })
         };
         assert!(!web_ui_enabled(&tray));
-        tray.web_uis = vec!["http://192.168.1.20:8095".into()];
+        tray.web_uis = Arc::new(vec!["http://192.168.1.20:8095".into()]);
         assert!(web_ui_enabled(&tray));
     }
 
@@ -1235,10 +1309,10 @@ mod tests {
             Some(Command::SelectDevice(Some("hw:0".into())))
         );
         // A configured device that is gone marks no row.
-        tray.snapshot.audio_device = Some("hw:9".into());
+        Arc::make_mut(&mut tray.snapshot).audio_device = Some("hw:9".into());
         let menu = tray.menu();
         assert!(device_group(&menu).selected >= device_group(&menu).options.len());
-        tray.snapshot.audio_device = None;
+        Arc::make_mut(&mut tray.snapshot).audio_device = None;
         assert_eq!(device_group(&tray.menu()).selected, 0);
     }
 

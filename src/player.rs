@@ -43,6 +43,10 @@ const SERVER_BUFFER_FRAMES: u32 = 4800;
 /// How often spun asks the sound server for its default output, while spun
 /// plays the system default.
 const DEFAULT_OUTPUT_CHECK: Duration = Duration::from_secs(2);
+/// Changes that arrive within this window of a successful save are coalesced
+/// into one write. A pending change is flushed when the window ends or when
+/// the player shuts down.
+const SAVE_COALESCE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Link {
@@ -219,9 +223,11 @@ impl Command {
 }
 
 pub const COMMAND_CAPACITY: usize = 32;
-pub type SnapshotTx = watch::Sender<Snapshot>;
-pub type SnapshotRx = watch::Receiver<Snapshot>;
-pub type DiscoveredRx = watch::Receiver<Vec<discovery::Server>>;
+/// Watch channels hold an `Arc` so that consumers share one snapshot instead
+/// of deep-cloning it on every change and every badge tick.
+pub type SnapshotTx = watch::Sender<Arc<Snapshot>>;
+pub type SnapshotRx = watch::Receiver<Arc<Snapshot>>;
+pub type DiscoveredRx = watch::Receiver<Arc<Vec<discovery::Server>>>;
 pub type CommandTx = mpsc::Sender<Command>;
 pub type CommandRx = mpsc::Receiver<Command>;
 
@@ -270,14 +276,49 @@ struct Settings {
     state_path: PathBuf,
     /// The gain that other media turns down while it plays.
     fade: Fade,
+    /// When the last save succeeded, for coalescing rapid changes.
+    last_saved: Option<Instant>,
+    /// A change arrived too soon after the last save and still needs writing.
+    dirty: bool,
 }
 
 impl Settings {
-    /// Saves the state. A failure only logs: the values still apply for this
-    /// run.
-    fn save(&self) {
-        if let Err(error) = self.state.save(&self.state_path) {
-            log::warn!("saving the state failed: {error:#}");
+    /// Saves the state now. A failure only logs: the values still apply for
+    /// this run.
+    fn save_now(&mut self) {
+        match self.state.save(&self.state_path) {
+            Ok(()) => self.last_saved = Some(Instant::now()),
+            Err(error) => log::warn!("saving the state failed: {error:#}"),
+        }
+    }
+
+    /// When a pending write may go out, for the async loops to wait on.
+    fn flush_at(&self) -> tokio::time::Instant {
+        match self.last_saved {
+            Some(at) => tokio::time::Instant::from_std(at + SAVE_COALESCE),
+            None => tokio::time::Instant::now(),
+        }
+    }
+
+    /// Writes a pending change after its window ends.
+    fn flush(&mut self) {
+        if self.dirty {
+            self.dirty = false;
+            self.save_now();
+        }
+    }
+
+    /// Saves the state, unless a save just went out: then the change is
+    /// remembered as dirty and written when the window ends or on shutdown.
+    fn save(&mut self) {
+        if self
+            .last_saved
+            .is_some_and(|at| at.elapsed() < SAVE_COALESCE)
+        {
+            self.dirty = true;
+        } else {
+            self.dirty = false;
+            self.save_now();
         }
     }
 
@@ -341,6 +382,16 @@ impl Settings {
     }
 }
 
+impl Drop for Settings {
+    /// Shutdown happens through several early returns in `run`; dropping
+    /// `Settings` covers all of them and writes the last coalesced change.
+    fn drop(&mut self) {
+        if self.dirty {
+            self.save_now();
+        }
+    }
+}
+
 /// Connects to the server of the state and keeps the connection up until
 /// shutdown. Without a server, spun waits for `discovered` to list exactly
 /// one server, or for a pick in the menu. Each config edit arrives on
@@ -370,12 +421,15 @@ pub async fn run(
         state,
         state_path,
         fade,
+        // The startup save above is not coalesced with the first change.
+        last_saved: None,
+        dirty: false,
     };
     let mut delay = MIN_RETRY_DELAY;
     let shutdown = shutdown_requested(shutdown_rx);
     tokio::pin!(shutdown);
     loop {
-        tx.send_replace(Snapshot::from_state(&settings.state));
+        tx.send_replace(Arc::new(Snapshot::from_state(&settings.state)));
         let Some(server_url) = settings.state.server_url.clone() else {
             log::info!("no server yet; waiting for a lone discovered server or a menu pick");
             let found = only_server(discovered.clone());
@@ -417,11 +471,11 @@ pub async fn run(
             }
         };
         log::warn!("Sendspin disconnected: {error}");
-        tx.send_replace(Snapshot {
+        tx.send_replace(Arc::new(Snapshot {
             link: Link::Disconnected,
             error: Some(error),
             ..Snapshot::from_state(&settings.state)
-        });
+        }));
         let retry = tokio::time::sleep(delay);
         match idle(retry, &mut settings, &tx, &mut commands, &mut shutdown).await {
             Ok(()) => {}
@@ -450,6 +504,9 @@ async fn idle<T>(
 ) -> Result<T, SessionEnd> {
     tokio::pin!(until);
     loop {
+        // Computed before the select so the watch branch can keep its own
+        // borrow of `settings.edits`.
+        let flush_at = settings.flush_at();
         tokio::select! {
             _ = shutdown.as_mut() => return Err(SessionEnd::Shutdown),
             output = &mut until => return Ok(output),
@@ -468,13 +525,19 @@ async fn idle<T>(
                     settings.select_device(name);
                 }
                 Some(command) => log::warn!("ignoring {command:?}: not connected"),
+            },
+            _ = tokio::time::sleep_until(flush_at), if settings.dirty => {
+                settings.flush();
             }
         }
-        // A device pick or an edit can change the device.
+        // A device pick or an edit can change the device. `make_mut` keeps
+        // the existing allocation when no consumer holds this snapshot.
         let device = &settings.state.audio_device;
         tx.send_if_modified(|snapshot| {
             let changed = snapshot.audio_device != *device;
-            snapshot.audio_device.clone_from(device);
+            if changed {
+                Arc::make_mut(snapshot).audio_device.clone_from(device);
+            }
             changed
         });
     }
@@ -848,7 +911,7 @@ async fn session(
         controllable: controller.is_some(),
         ..Snapshot::from_state(&settings.state)
     };
-    tx.send_replace(snapshot.clone());
+    tx.send_replace(Arc::new(snapshot.clone()));
     let mut player = Player {
         session: player.attach_empty(),
         clock: clock_sync,
@@ -862,6 +925,9 @@ async fn session(
     let mut default_check = tokio::time::interval(DEFAULT_OUTPUT_CHECK);
     default_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let end = loop {
+        // See `idle`: the deadline is a local so the select can borrow the
+        // config watch and the pending-save flag independently.
+        let flush_at = settings.flush_at();
         tokio::select! {
             _ = shutdown.as_mut() => break SessionEnd::Shutdown,
             // The role sessions take the stream messages and the player
@@ -873,7 +939,7 @@ async fn session(
                 apply_message(&mut snapshot, message, |time| {
                     player.clock.lock().server_to_local_instant(time)
                 });
-                tx.send_replace(snapshot.clone());
+                tx.send_replace(Arc::new(snapshot.clone()));
             }
             // A `Some(..)` pattern turns its branch off when the session
             // closes. A stream start, a stream end, and a lost device decide
@@ -883,7 +949,7 @@ async fn session(
                 let result = player.handle(event, settings.state.audio_device.as_deref());
                 if settles {
                     snapshot.error = failure(result);
-                    tx.send_replace(snapshot.clone());
+                    tx.send_replace(Arc::new(snapshot.clone()));
                 }
             }
             // The session applies the server's volume and delay itself.
@@ -911,7 +977,7 @@ async fn session(
                     ArtworkEvent::Data(_) | ArtworkEvent::End => None,
                     ArtworkEvent::Start(_) => continue,
                 };
-                tx.send_replace(snapshot.clone());
+                tx.send_replace(Arc::new(snapshot.clone()));
             }
             // ponytail: asks the sound server every 2 s, because cpal's
             // PulseAudio host keeps a stream on the output that was the
@@ -921,7 +987,7 @@ async fn session(
                 if player.default_output_changed() {
                     log::info!("the default audio output changed; switching to it");
                     player.reopen(None, &mut snapshot);
-                    tx.send_replace(snapshot.clone());
+                    tx.send_replace(Arc::new(snapshot.clone()));
                 }
             }
             Ok(()) = settings.edits.changed() => {
@@ -931,7 +997,7 @@ async fn session(
                 }
                 if settings.state.audio_device != device {
                     player.reopen(settings.state.audio_device.as_deref(), &mut snapshot);
-                    tx.send_replace(snapshot.clone());
+                    tx.send_replace(Arc::new(snapshot.clone()));
                 }
             }
             command = commands.recv() => {
@@ -948,7 +1014,7 @@ async fn session(
                     Command::SelectDevice(name) => {
                         if settings.select_device(name) {
                             player.reopen(settings.state.audio_device.as_deref(), &mut snapshot);
-                            tx.send_replace(snapshot.clone());
+                            tx.send_replace(Arc::new(snapshot.clone()));
                         }
                         continue;
                     }
@@ -970,6 +1036,9 @@ async fn session(
                     Ok(Err(error)) => log::warn!("command failed: {error}"),
                     Err(_) => log::warn!("command timed out"),
                 }
+            },
+            _ = tokio::time::sleep_until(flush_at), if settings.dirty => {
+                settings.flush();
             }
         }
     };
@@ -1276,8 +1345,8 @@ mod tests {
             ..State::default()
         };
         let (config, edits) = watch::channel(Config::default());
-        let (tx, snapshots) = watch::channel(Snapshot::default());
-        let (_, discovered) = watch::channel(Vec::new());
+        let (tx, snapshots) = watch::channel(Arc::new(Snapshot::default()));
+        let (_, discovered) = watch::channel(Arc::new(Vec::new()));
         let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
         let (shutdown, shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(run(
@@ -1389,10 +1458,10 @@ mod tests {
             .unwrap()
         }
 
-        async fn wait_snapshot(&mut self, predicate: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        async fn wait_snapshot(&mut self, predicate: impl Fn(&Snapshot) -> bool) -> Arc<Snapshot> {
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    let snapshot = self.run.snapshots.borrow_and_update().clone();
+                    let snapshot = Arc::clone(&*self.run.snapshots.borrow_and_update());
                     if predicate(&snapshot) {
                         return snapshot;
                     }
@@ -1523,6 +1592,7 @@ mod tests {
         assert!(
             snapshot
                 .error
+                .as_ref()
                 .is_some_and(|error| error.starts_with("cannot play stream"))
         );
         server
@@ -1548,7 +1618,7 @@ mod tests {
             .wait_snapshot(|snapshot| snapshot.audio_device.is_some())
             .await;
         assert_eq!(snapshot.audio_device, dac);
-        assert_eq!(server.run.saved_state().audio_device, dac);
+        server.wait_saved(|state| state.audio_device == dac).await;
         server
             .run
             .commands
@@ -1558,7 +1628,11 @@ mod tests {
         server
             .wait_snapshot(|snapshot| snapshot.audio_device.is_none())
             .await;
-        assert_eq!(server.run.saved_state().audio_device, None);
+        // The second pick can arrive inside the save window; the pending
+        // write goes out when it ends.
+        server
+            .wait_saved(|state| state.audio_device.is_none())
+            .await;
         server.finish().await;
     }
 
@@ -1801,22 +1875,49 @@ mod tests {
             label: label.into(),
             url: format!("ws://{label}.local:8927/sendspin"),
         };
-        let (tx, rx) = watch::channel(Vec::new());
+        let (tx, rx) = watch::channel(Arc::new(Vec::new()));
         let started = tokio::time::Instant::now();
         let pick = tokio::spawn(only_server(rx));
-        tx.send_replace(vec![server("kitchen")]);
+        tx.send_replace(Arc::new(vec![server("kitchen")]));
         assert_eq!(pick.await.unwrap(), server("kitchen").url);
         assert!(started.elapsed() >= DISCOVERY_SETTLE);
 
         // A second server turns up before the list settles. spun then waits
         // for a menu pick, even after the second server goes away.
-        let (tx, rx) = watch::channel(vec![server("kitchen")]);
+        let (tx, rx) = watch::channel(Arc::new(vec![server("kitchen")]));
         let pick = tokio::spawn(only_server(rx));
         tokio::time::sleep(DISCOVERY_SETTLE / 2).await;
-        tx.send_replace(vec![server("kitchen"), server("attic")]);
+        tx.send_replace(Arc::new(vec![server("kitchen"), server("attic")]));
         tokio::time::sleep(DISCOVERY_SETTLE / 2).await;
-        tx.send_replace(vec![server("kitchen")]);
+        tx.send_replace(Arc::new(vec![server("kitchen")]));
         tokio::time::sleep(DISCOVERY_SETTLE * 10).await;
         assert!(!pick.is_finished());
+    }
+
+    /// A burst of changes writes the state once; the last change goes out
+    /// when `Settings` is dropped.
+    #[test]
+    fn rapid_state_changes_are_coalesced_and_flushed_on_drop() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let state_path = state_dir.path().join("state.toml");
+        let (_config, edits) = watch::channel(Config::default());
+        let mut settings = Settings {
+            config: Config::default(),
+            edits,
+            state: State::default(),
+            state_path: state_path.clone(),
+            fade: Fade::new(),
+            last_saved: None,
+            dirty: false,
+        };
+        settings.remember(|state| state.volume = 60);
+        assert!(!settings.dirty && settings.last_saved.is_some());
+        settings.remember(|state| state.volume = 55);
+        settings.remember(|state| state.volume = 50);
+        assert!(settings.dirty);
+        // The first write went out; the two rapid ones share one pending write.
+        assert_eq!(State::load(&state_path).unwrap().volume, 60);
+        drop(settings);
+        assert_eq!(State::load(&state_path).unwrap().volume, 50);
     }
 }
